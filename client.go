@@ -31,6 +31,8 @@ type Client struct {
 type Error struct {
 	Status int
 	Detail string
+	// Code is set when the API returns a machine-readable error code.
+	Code string
 }
 
 func (e *Error) Error() string {
@@ -162,6 +164,13 @@ func (s *Sandbox) Refresh(ctx context.Context) error {
 	return nil
 }
 
+// The guest kills an exec with no TimeoutSeconds at 100 seconds, and the API
+// answers up to 45 seconds after that.
+const (
+	execDefaultTimeoutSeconds = 100
+	execResponseGraceSeconds  = 45
+)
+
 func (s *Sandbox) Exec(ctx context.Context, command any, options ExecOptions) (ExecResult, error) {
 	var argv []string
 	switch value := command.(type) {
@@ -219,11 +228,17 @@ func (s *Sandbox) ReadFile(ctx context.Context, path string) ([]byte, error) {
 }
 
 func (s *Sandbox) Pause(ctx context.Context) error {
-	return s.lifecycle(ctx, "pause")
+	return s.PauseWithOptions(ctx, DriveLifecycleOptions{})
+}
+
+// PauseWithOptions checks uploads and disconnects Drive before pausing.
+// After Resume, call MountDrive again. ForceDrive skips both safeguards.
+func (s *Sandbox) PauseWithOptions(ctx context.Context, options DriveLifecycleOptions) error {
+	return s.lifecycle(ctx, "pause"+options.query(), shutdownOverhead+120*time.Second)
 }
 
 func (s *Sandbox) Resume(ctx context.Context) error {
-	return s.lifecycle(ctx, "resume")
+	return s.lifecycle(ctx, "resume", 0)
 }
 
 func (s *Sandbox) SetTimeout(ctx context.Context, seconds int) error {
@@ -243,19 +258,24 @@ func (s *Sandbox) SetTimeout(ctx context.Context, seconds int) error {
 }
 
 func (s *Sandbox) Destroy(ctx context.Context) error {
-	return s.client.request(
+	return s.DestroyWithOptions(ctx, DriveLifecycleOptions{})
+}
+
+// DestroyWithOptions asks for deletion. ForceDrive can discard pending uploads.
+func (s *Sandbox) DestroyWithOptions(ctx context.Context, options DriveLifecycleOptions) error {
+	return s.client.withMinimumTimeout(shutdownOverhead+45*time.Second).request(
 		ctx,
 		http.MethodDelete,
-		"/run-cloud/sandboxes/"+url.PathEscape(s.ID),
+		"/run-cloud/sandboxes/"+url.PathEscape(s.ID)+options.query(),
 		nil,
 		nil,
 		nil,
 	)
 }
 
-func (s *Sandbox) lifecycle(ctx context.Context, action string) error {
+func (s *Sandbox) lifecycle(ctx context.Context, action string, wait time.Duration) error {
 	var record SandboxRecord
-	if err := s.client.request(
+	if err := s.client.withMinimumTimeout(wait).request(
 		ctx,
 		http.MethodPost,
 		"/run-cloud/sandboxes/"+url.PathEscape(s.ID)+"/"+action,
@@ -267,6 +287,19 @@ func (s *Sandbox) lifecycle(ctx context.Context, action string) error {
 	}
 	s.SandboxRecord = record
 	return nil
+}
+
+// withMinimumTimeout lets a slow guest answer without modifying the caller's
+// shared HTTP client. An earlier context deadline still cancels this request.
+func (c *Client) withMinimumTimeout(wait time.Duration) *Client {
+	if c.httpClient.Timeout == 0 || c.httpClient.Timeout >= wait {
+		return c
+	}
+	client := *c
+	httpClient := *c.httpClient
+	httpClient.Timeout = wait
+	client.httpClient = &httpClient
+	return &client
 }
 
 func (c *Client) request(
@@ -307,8 +340,15 @@ func (c *Client) request(
 	}
 	if response.StatusCode >= 400 {
 		detail := strings.TrimSpace(string(raw))
+		var code string
 		var payload map[string]any
 		if json.Unmarshal(raw, &payload) == nil {
+			nested, _ := payload["error"].(map[string]any)
+			code, _ = nested["code"].(string)
+			if code == "" {
+				// Drive lifecycle conflicts can have a top-level error code.
+				code, _ = payload["code"].(string)
+			}
 			for _, key := range []string{"detail", "error", "message"} {
 				if value, ok := payload[key].(string); ok && value != "" {
 					detail = value
@@ -316,7 +356,7 @@ func (c *Client) request(
 				}
 			}
 		}
-		return &Error{Status: response.StatusCode, Detail: detail}
+		return &Error{Status: response.StatusCode, Detail: detail, Code: code}
 	}
 	if output == nil || len(raw) == 0 {
 		return nil
